@@ -51,7 +51,11 @@ TMDB_READ_ACCESS_TOKEN=eyJ...
 # TMDB_REGION=US        # country for age ratings, charts and streaming services (default US)
 # TMDB_LANGUAGE=en-US   # response language (default en-US)
 # TMDB_ORIGIN_COUNTRY=US  # origin country for broad searches (default US; "any" for worldwide)
+# How movie lists are laid out unless you ask otherwise (passed to the agent as answer_format):
+# TMDB_ANSWER_FORMAT="Table with columns Year | Movie Title | Rating (age rating, certification) | Gross (revenue_usd) | Score (TMDB user score, rating) | Studio (companies)"
 ```
+
+Hermes reads `.env` on every turn, so changes to `TMDB_ANSWER_FORMAT`, `TMDB_REGION` and `TMDB_ORIGIN_COUNTRY` take effect without a restart.
 
 Then restart the gateway, which loads plugins at startup:
 
@@ -70,7 +74,7 @@ hermes tools list | grep tmdb  # the five tmdb_* tools
   - It retries HTTP 429 up to twice, honouring `Retry-After`. TMDB's limit is about 40 requests per second.
 - `tools.py` holds the five tools and the name-to-id lookups.
   - Genre, streaming-provider and name lookups are cached in memory for 6 to 24 hours.
-  - With `include_details`, `tmdb_discover_movies` fetches every returned movie's details, five at a time. This is automatic when sorting by revenue or using a money filter. A trimmed copy of each movie's details is cached for 6 hours.
+  - The list tools (`tmdb_discover_movies`, `tmdb_person` and `tmdb_charts`) fetch every returned movie's details by default, five at a time: gross, budget, age rating, runtime, directors and studios. A trimmed copy of each movie's details is cached for 6 hours. Pass `include_details: false` to get a quicker list without them.
   - Results with more than 20 rows leave out each movie's overview, poster and cast, which keeps 100 rows around 15 KB.
 
 ## Command line (Claude Code skills and other agents)

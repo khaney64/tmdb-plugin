@@ -396,6 +396,33 @@ def _summaries(client, movie_ids: list[int], region: str) -> dict[int, dict]:
         return dict(pool.map(fetch, movie_ids))
 
 
+def _wants_details(args: dict) -> bool:
+    """Gross, budget, age rating, director and studio are on by default (cached per movie)."""
+    value = args.get("include_details")
+    return True if value is None else bool(value) and str(value).lower() != "false"
+
+
+def _add_details(client, rows: list[dict], region: str, summaries: dict | None = None) -> None:
+    if summaries is None:
+        summaries = _summaries(client, [r["id"] for r in rows], region)
+    for row in rows:
+        row.update(summaries.get(row["id"]) or {})
+
+
+def _finish_list(result: dict) -> dict:
+    """Trim long lists and pass on the operator's answer format (TMDB_ANSWER_FORMAT)."""
+    rows = result.get("results") or []
+    if len(rows) > COMPACT_ABOVE:
+        for row in rows:
+            for field in COMPACT_DROPS:
+                row.pop(field, None)
+        result["compact"] = f"Over {COMPACT_ABOVE} results: overview, poster_url and top_cast omitted."
+    answer_format = (_secret("TMDB_ANSWER_FORMAT") or "").strip()
+    if answer_format:
+        result["answer_format"] = answer_format
+    return result
+
+
 def _money_arg(args: dict, name: str) -> int | None:
     """A USD amount: 152000000, '152M', '$152 million', '1.5B'."""
     value = args.get(name)
@@ -601,20 +628,11 @@ def discover_movies(args: dict) -> dict:
     else:
         movies, total = _paged(client, "/discover/movie", params, limit)
         summaries = None
-        if args.get("include_details") or sort == "revenue":
-            summaries = _summaries(client, [m["id"] for m in movies], region)
 
     genre_names = _genre_names(client)
-    compact = len(movies) > COMPACT_ABOVE
-    rows = []
-    for movie in movies:
-        row = _movie_row(movie, genre_names)
-        if summaries is not None:
-            row.update(summaries[movie["id"]])
-        if compact:
-            for field in COMPACT_DROPS:
-                row.pop(field, None)
-        rows.append(row)
+    rows = [_movie_row(m, genre_names) for m in movies]
+    if summaries is not None or _wants_details(args) or sort == "revenue":
+        _add_details(client, rows, region, summaries)
 
     hidden = {"language", "include_adult", "include_video"}
     result = {"total_results": total, "returned": len(rows),
@@ -622,9 +640,7 @@ def discover_movies(args: dict) -> dict:
               "resolved": resolved, "defaults_applied": defaults, "results": rows}
     if money_filter:
         result["money_filter"] = money_filter
-    if compact:
-        result["compact"] = f"Over {COMPACT_ABOVE} results: overview, poster_url and top_cast omitted."
-    return result
+    return _finish_list(result)
 
 
 def search(args: dict) -> dict:
@@ -810,8 +826,12 @@ def person(args: dict) -> dict:
                reverse=order == "desc")
     rows = dated + undated
 
+    matching = len(rows)
+    rows = rows[:_limit(args.get("limit"), 25)]
+    if _wants_details(args):
+        _add_details(client, rows, _region())
     imdb_id = d.get("imdb_id") or (d.get("external_ids") or {}).get("imdb_id")
-    return {
+    return _finish_list({
         "person": {
             "id": d.get("id"), "name": d.get("name"), "known_for_department": d.get("known_for_department"),
             "birthday": d.get("birthday"), "deathday": d.get("deathday"),
@@ -820,8 +840,8 @@ def person(args: dict) -> dict:
             "url": f"{TMDB_WEB}/person/{d.get('id')}", "profile_url": _image(d.get("profile_path"), "w185"),
         },
         "resolved": resolved, "role": role, "defaults_applied": defaults,
-        "matching_credits": len(rows), "results": rows[:_limit(args.get("limit"), 25)],
-    }
+        "matching_credits": matching, "results": rows,
+    })
 
 
 def charts(args: dict) -> dict:
@@ -834,8 +854,11 @@ def charts(args: dict) -> dict:
         params["region"] = _region()
     movies, total = _paged(client, CHARTS[chart], params, _limit(args.get("limit"), 20))
     genre_names = _genre_names(client)
-    return {"chart": chart, "region": params.get("region"), "total_results": total,
-            "results": [_movie_row(m, genre_names) for m in movies]}
+    rows = [_movie_row(m, genre_names) for m in movies]
+    if _wants_details(args):
+        _add_details(client, rows, _region())
+    return _finish_list({"chart": chart, "region": params.get("region"), "total_results": total,
+                         "results": rows})
 
 
 # --- registration -----------------------------------------------------------------------------
@@ -850,6 +873,11 @@ def _handler(tool):
 
 
 NAMES = {"type": "array", "items": {"type": "string"}}
+DETAILS_PARAM = {"type": "boolean", "description": (
+    "Default true: each row also gets certification (age rating), revenue_usd, budget_usd, runtime, "
+    "directors, top_cast and companies (one cached call per movie). Set false for a quicker bare list.")}
+ANSWER_FORMAT_NOTE = ("When a result has answer_format, lay out the answer that way unless the user "
+                      "asked for something else.")
 MODE = {"type": "string", "enum": ["all", "any"]}
 
 DISCOVER_SCHEMA = {
@@ -872,7 +900,9 @@ DISCOVER_SCHEMA = {
         "(defaults_applied.origin_country; say so in the answer); naming cast, crew, companies or "
         "original_language skips that default, and origin_country='any' turns it off. Ratings are TMDB "
         "user scores (0-10), not IMDb/Rotten Tomatoes. 20 results by default; raise limit for more "
-        f"(over {COMPACT_ABOVE} results, rows omit overview/poster/cast to stay readable)."),
+        f"(over {COMPACT_ABOVE} results, rows omit overview/poster/cast to stay readable). Rows carry "
+        "certification (age rating), revenue_usd, budget_usd, directors and companies by default. "
+        f"{ANSWER_FORMAT_NOTE}"),
     "parameters": {
         "type": "object",
         "properties": {
@@ -912,7 +942,7 @@ DISCOVER_SCHEMA = {
             "sort": {"type": "string", "enum": list(SORT_FIELDS), "description": "popularity (default), rating, revenue, release_date, vote_count or title."},
             "order": {"type": "string", "enum": ["desc", "asc"], "description": "desc (default; asc for title)."},
             "limit": {"type": "integer", "description": f"Results to return (default 20, max {MAX_LIMIT})."},
-            "include_details": {"type": "boolean", "description": "Also fetch budget, revenue, runtime, certification, directors, top cast and companies for every result (one extra call each, cached). Automatic when sort=revenue or a money filter is set."},
+            "include_details": DETAILS_PARAM,
         },
     },
 }
@@ -957,7 +987,8 @@ PERSON_SCHEMA = {
     "description": (
         "A person's biography and movie filmography, filtered by role and years and sorted. Use for "
         "'movies directed by X', 'Tom Hanks's best-rated films', 'what did X write in the 2000s'. "
-        "Appearances as themselves (documentaries, award shows) are left out unless include_self."),
+        "Appearances as themselves (documentaries, award shows) are left out unless include_self. "
+        f"{ANSWER_FORMAT_NOTE}"),
     "parameters": {
         "type": "object",
         "properties": {
@@ -969,6 +1000,7 @@ PERSON_SCHEMA = {
             "order": {"type": "string", "enum": ["desc", "asc"], "description": "desc (default; asc for title)."},
             "min_votes": {"type": "integer", "description": "Minimum TMDB votes."},
             "include_self": {"type": "boolean", "description": "Include appearances as self/himself/herself."},
+            "include_details": DETAILS_PARAM,
             "limit": {"type": "integer", "description": f"Credits to return (default 25, max {MAX_LIMIT})."},
         },
         "required": ["person"],
@@ -979,11 +1011,13 @@ CHARTS_SCHEMA = {
     "name": "tmdb_charts",
     "description": (
         "TMDB movie charts: trending_day / trending_week (worldwide buzz), popular, top_rated (all-time "
-        "by user score), now_playing (in theatres) and upcoming, the last four for the configured region."),
+        "by user score), now_playing (in theatres) and upcoming, the last four for the configured region. "
+        f"{ANSWER_FORMAT_NOTE}"),
     "parameters": {
         "type": "object",
         "properties": {
             "chart": {"type": "string", "enum": list(CHARTS), "description": "Which chart."},
+            "include_details": DETAILS_PARAM,
             "limit": {"type": "integer", "description": f"Results to return (default 20, max {MAX_LIMIT})."},
         },
         "required": ["chart"],

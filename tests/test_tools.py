@@ -70,6 +70,7 @@ def base_routes(**extra):
             {"provider_id": 337, "provider_name": "Disney Plus", "display_priority": 2},
             {"provider_id": 1796, "provider_name": "Netflix basic with Ads", "display_priority": 30}]},
         "/discover/movie": discover_page,
+        "/movie/*": lambda movie_id: {"revenue": 0, "budget": 0},  # details are fetched by default
     }
     routes.update(extra)
     return routes
@@ -82,7 +83,7 @@ def fake(monkeypatch):
         monkeypatch.setattr(tools, "_client", lambda: client)
         return client
     monkeypatch.setattr(tools, "_CACHE", TtlCache())
-    for name in ("TMDB_REGION", "TMDB_LANGUAGE", "TMDB_ORIGIN_COUNTRY"):
+    for name in ("TMDB_REGION", "TMDB_LANGUAGE", "TMDB_ORIGIN_COUNTRY", "TMDB_ANSWER_FORMAT"):
         monkeypatch.delenv(name, raising=False)
     return install
 
@@ -319,6 +320,63 @@ def test_details_cover_every_row_and_large_results_are_compact(fake):
     small = call(tools.discover_movies, include_details=True, limit=3)
     assert "overview" in small["results"][0] and "top_cast" in small["results"][0]
     assert "compact" not in small
+
+
+MONEYED = {"revenue": 98_700_000, "budget": 20_000_000, "runtime": 129,
+           "production_companies": [{"name": "Participant"}, {"name": "Anonymous Content"}],
+           "release_dates": {"results": [{"iso_3166_1": "US", "release_dates": [{"type": 3, "certification": "R"}]}]},
+           "credits": {"crew": [{"job": "Director", "name": "Tom McCarthy"}]}}
+
+
+@pytest.mark.parametrize("tool, args", [
+    (tools.discover_movies, {"limit": 2}),
+    (tools.charts, {"chart": "popular", "limit": 2}),
+    (tools.person, {"person": "Tom Hanks", "limit": 2}),
+])
+def test_list_tools_include_gross_rating_and_studio_by_default(fake, tool, args):
+    routes = person_routes()
+    routes.update({"/movie/popular": discover_page, "/movie/*": lambda movie_id: MONEYED})
+    fake(routes)
+    row = call(tool, **args)["results"][0]
+    assert row["revenue_usd"] == 98_700_000
+    assert row["certification"] == "R"
+    assert row["companies"] == ["Participant", "Anonymous Content"]
+    assert row["directors"] == ["Tom McCarthy"]
+
+
+@pytest.mark.parametrize("tool, args", [
+    (tools.discover_movies, {"limit": 2}),
+    (tools.charts, {"chart": "popular", "limit": 2}),
+    (tools.person, {"person": "Tom Hanks", "limit": 2}),
+])
+def test_details_can_be_turned_off(fake, tool, args):
+    routes = person_routes()
+    routes["/movie/popular"] = discover_page
+    client = fake(routes)
+    row = call(tool, include_details=False, **args)["results"][0]
+    assert "revenue_usd" not in row
+    assert not [c for c in client.calls if c[0].startswith("/movie/") and c[0] != "/movie/popular"]
+
+
+def test_person_fetches_details_only_for_returned_credits(fake):
+    client = fake(person_routes())
+    result = call(tools.person, person="Tom Hanks", sort="release_date", limit=2)
+    assert result["matching_credits"] == 5
+    assert sorted(c[0] for c in client.calls if c[0].startswith("/movie/")) == ["/movie/9", "/movie/901"]
+
+
+@pytest.mark.parametrize("tool, args", [
+    (tools.discover_movies, {"limit": 1}),
+    (tools.charts, {"chart": "popular", "limit": 1}),
+    (tools.person, {"person": "Tom Hanks", "limit": 1}),
+])
+def test_configured_answer_format_is_passed_to_the_agent(fake, monkeypatch, tool, args):
+    routes = person_routes()
+    routes["/movie/popular"] = discover_page
+    fake(routes)
+    assert "answer_format" not in call(tool, **args)
+    monkeypatch.setenv("TMDB_ANSWER_FORMAT", "Table: Year | Title | Gross")
+    assert call(tool, **args)["answer_format"] == "Table: Year | Title | Gross"
 
 
 def test_details_are_cached_between_calls(fake):

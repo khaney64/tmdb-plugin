@@ -28,3 +28,5 @@ optional_env:
     description: "Response language (default en-US)"
   - name: TMDB_ORIGIN_COUNTRY
     description: "Origin country that broad movie searches default to (default US; 'any' for worldwide)"
+  - name: TMDB_ANSWER_FORMAT
+    description: "How the agent should lay out movie lists unless asked otherwise, e.g. a table's columns"
