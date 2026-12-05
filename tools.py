@@ -721,7 +721,7 @@ DISCOVER_SCHEMA = {
             "cast_mode": {**MODE, "description": "all (default): every actor appears; any: at least one."},
             "crew": {**NAMES, "description": "Crew names, matching ANY crew job (writing, producing, even 'Thanks' credits). For 'directed by X' use tmdb_person with role=director instead, which filters by job."},
             "crew_mode": {**MODE, "description": "all (default) or any."},
-            "companies": {**NAMES, "description": "Production companies by their TMDB name, e.g. ['Pixar'], ['A24']. A brand is several companies: Disney = ['Walt Disney Pictures', 'Walt Disney Animation Studios', 'Pixar', 'Marvel Studios', 'Lucasfilm Ltd.'] with companies_mode=any."},
+            "companies": {**NAMES, "description": "Production companies by their TMDB name, e.g. ['Pixar'], ['A24']. A brand is several companies: Disney = ['Walt Disney Pictures', 'Walt Disney Animation Studios', 'Pixar', 'Marvel Studios', 'Lucasfilm Ltd.'] with companies_mode=any. TMDB records PRODUCTION companies only (no distributor field), so films a studio only distributed are missing (e.g. A24 released Talk to Me and Hereditary but did not produce them): say 'produced by', and note that distributed releases may be missing."},
             "companies_mode": {**MODE, "description": "any (default): made by at least one; all: co-produced by every one."},
             "exclude_companies": {**NAMES, "description": "Companies to exclude."},
             "genres": {**NAMES, "description": "Genres, e.g. ['Comedy', 'Romance']: Action, Adventure, Animation, Comedy, Crime, Documentary, Drama, Family, Fantasy, History, Horror, Music, Mystery, Romance, Science Fiction, TV Movie, Thriller, War, Western."},

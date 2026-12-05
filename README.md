@@ -30,6 +30,7 @@ You pass names, not TMDB ids. The tools look up the ids for people, studios, key
 - **Ratings** are TMDB user scores from 0 to 10, not IMDb, Rotten Tomatoes or Metacritic. Sorting by rating applies a minimum vote count, so obscure titles with few votes don't top the list. Discover uses the highest of 1000, 200 or 50 votes that still fills the request; filmographies use 50.
 - **Popularity** measures activity on TMDB now, not how popular a film was on release.
 - **Studios:** a brand like Disney is several TMDB companies (Walt Disney Pictures, Walt Disney Animation Studios, Pixar, Marvel Studios, Lucasfilm Ltd.). TMDB's company search ranks poorly, and "Disney" puts Disney+ first. So studio and keyword names must match a TMDB name exactly or nearly (plural forms and suffixes like "Ltd." are ignored). Otherwise the tool returns the closest candidates for the agent to retry with.
+- **Distributors:** TMDB only records *production* companies and has no distributor field. A studio filter therefore misses films the studio only distributed. A24 released Talk to Me ($92M) and Hereditary ($88M) but isn't listed on either, so neither shows up in "A24's highest-grossing movies". Treat studio results as "produced by", not "released by".
 - **Crew filter:** `crew` matches any crew job, including "Thanks" credits. "Directed by" questions go through `tmdb_person` with `role=director`.
 - **Awards** such as the Oscars are not in TMDB.
 
