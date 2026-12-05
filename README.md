@@ -74,3 +74,7 @@ TMDB_READ_ACCESS_TOKEN=... python scripts/live_check.py       # ~120 real API ca
 ```
 
 `tests/pytest.ini` makes `tests/` the rootdir, so pytest never imports the plugin's root `__init__.py` on its own. Hermes imports that file as a package.
+
+## License
+
+[MIT](LICENSE). TMDB data and images are subject to [TMDB's terms of use](https://www.themoviedb.org/api-terms-of-use).

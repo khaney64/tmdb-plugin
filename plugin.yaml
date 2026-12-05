@@ -8,6 +8,7 @@ description: >
   is not endorsed or certified by TMDB.
 author: khaney64
 homepage: https://github.com/khaney64/tmdb-plugin
+license: MIT
 provides_tools:
   - tmdb_discover_movies
   - tmdb_search
