@@ -66,6 +66,23 @@ hermes tools list | grep tmdb  # the five tmdb_* tools
   - Genre, streaming-provider and name lookups are cached in memory for 6 to 24 hours.
   - `tmdb_discover_movies` with `include_details` (automatic when sorting by revenue) fetches each movie's details, up to 20, five at a time.
 
+## Command line (Claude Code skills and other agents)
+
+`scripts/tmdb_cli.py` runs the same tools without Hermes. Each command takes the same arguments as its tool, as one JSON object, and prints the tool's JSON:
+
+```bash
+python scripts/tmdb_cli.py discover --args '{"year": 2015, "sort": "revenue", "limit": 10}'
+python scripts/tmdb_cli.py person --args '{"person": "Clint Eastwood", "role": "director"}'
+echo '{"title": "Schindler'"'"'s List"}' | python scripts/tmdb_cli.py movie --args -
+python scripts/tmdb_cli.py schema discover      # parameter definitions
+```
+
+- **Commands:** `discover`, `search`, `movie`, `person` and `charts`.
+- **Exit codes:** 0 for a result, 1 for a tool error (`{"error": ...}`), 2 for bad usage.
+- **Token:** read from `TMDB_READ_ACCESS_TOKEN`. If that isn't set, from the file named by `TMDB_TOKEN_FILE`, which defaults to `~/.tmdb/token`.
+
+To use it as a [Claude Code skill](https://docs.claude.com/en/docs/claude-code/skills), write a `~/.claude/skills/tmdb/SKILL.md` that runs this script. Copy the commands and the "which sort answers which question" guidance from the tool descriptions in `tools.py`.
+
 ## Development
 
 ```bash
