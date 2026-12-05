@@ -376,7 +376,9 @@ def test_configured_answer_format_is_passed_to_the_agent(fake, monkeypatch, tool
     fake(routes)
     assert "answer_format" not in call(tool, **args)
     monkeypatch.setenv("TMDB_ANSWER_FORMAT", "Table: Year | Title | Gross")
-    assert call(tool, **args)["answer_format"] == "Table: Year | Title | Gross"
+    result = call(tool, **args)
+    assert result["answer_format"] == "The user's saved preference for movie lists: Table: Year | Title | Gross"
+    assert next(iter(result)) == "answer_format"
 
 
 def test_details_are_cached_between_calls(fake):

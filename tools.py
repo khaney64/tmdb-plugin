@@ -418,8 +418,8 @@ def _finish_list(result: dict) -> dict:
                 row.pop(field, None)
         result["compact"] = f"Over {COMPACT_ABOVE} results: overview, poster_url and top_cast omitted."
     answer_format = (_secret("TMDB_ANSWER_FORMAT") or "").strip()
-    if answer_format:
-        result["answer_format"] = answer_format
+    if answer_format:  # first key, so the agent reads it before the rows
+        return {"answer_format": f"The user's saved preference for movie lists: {answer_format}", **result}
     return result
 
 
@@ -876,8 +876,9 @@ NAMES = {"type": "array", "items": {"type": "string"}}
 DETAILS_PARAM = {"type": "boolean", "description": (
     "Default true: each row also gets certification (age rating), revenue_usd, budget_usd, runtime, "
     "directors, top_cast and companies (one cached call per movie). Set false for a quicker bare list.")}
-ANSWER_FORMAT_NOTE = ("When a result has answer_format, lay out the answer that way unless the user "
-                      "asked for something else.")
+ANSWER_FORMAT_NOTE = ("When a result has answer_format, it is the user's own saved layout for movie "
+                      "lists: present the movies that way, with every column it names (commentary may "
+                      "follow the table), unless the user asks for a different layout in this conversation.")
 MODE = {"type": "string", "enum": ["all", "any"]}
 
 DISCOVER_SCHEMA = {
@@ -898,7 +899,8 @@ DISCOVER_SCHEMA = {
         "cut-off, so 'top grossing under X' is one call. For a span of years use released_from/"
         "released_to in ONE call, not a call per year. Broad searches default to US-origin films "
         "(defaults_applied.origin_country; say so in the answer); naming cast, crew, companies or "
-        "original_language skips that default, and origin_country='any' turns it off. Ratings are TMDB "
+        "original_language skips that default; set origin_country ONLY when the user names a country or "
+        "asks for international/foreign/worldwide films ('any'). Ratings are TMDB "
         "user scores (0-10), not IMDb/Rotten Tomatoes. 20 results by default; raise limit for more "
         f"(over {COMPACT_ABOVE} results, rows omit overview/poster/cast to stay readable). Rows carry "
         "certification (age rating), revenue_usd, budget_usd, directors and companies by default. "
@@ -932,7 +934,7 @@ DISCOVER_SCHEMA = {
             "runtime_min": {"type": "integer", "description": "Minimum runtime in minutes."},
             "runtime_max": {"type": "integer", "description": "Maximum runtime in minutes."},
             "original_language": {"type": "string", "description": "ISO 639-1 original language, e.g. 'ko' for Korean films."},
-            "origin_country": {"type": "string", "description": "ISO 3166-1 origin country, e.g. 'JP', or 'any' for worldwide. Default for broad searches: US (not applied when cast, crew, companies or original_language is given)."},
+            "origin_country": {"type": "string", "description": "Leave unset unless the user names a country ('JP') or asks for international/foreign/worldwide films ('any'): broad searches default to the user's chosen country (US), except when cast, crew, companies or original_language is given."},
             "min_revenue": {"type": "string", "description": "Worldwide gross at least this many USD, e.g. '100M' or 100000000. Movies with no TMDB revenue figure are excluded."},
             "max_revenue": {"type": "string", "description": "Worldwide gross at most this many USD, e.g. '152M' for 'grossed under 152 million'."},
             "min_budget": {"type": "string", "description": "Budget at least this many USD, e.g. '100M'."},
