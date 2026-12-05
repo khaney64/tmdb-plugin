@@ -28,12 +28,19 @@ TOOLSET = "tmdb"
 TOKEN_ENV = "TMDB_READ_ACCESS_TOKEN"
 DEFAULT_REGION = "US"
 DEFAULT_LANGUAGE = "en-US"
+DEFAULT_ORIGIN_COUNTRY = "US"
+ANY_COUNTRY = {"ANY", "ALL", "*", "WORLDWIDE"}
 TMDB_WEB = "https://www.themoviedb.org"
 REFERENCE_TTL_SECONDS = 24 * 3600
 LOOKUP_TTL_SECONDS = 6 * 3600
 MAX_LIMIT = 100
-MAX_DETAILED = 20
 DETAIL_WORKERS = 5
+MAX_PAGE = 500  # TMDB rejects page > 500
+MAX_SCANNED = 300  # movies whose details a money-filtered scan may read
+COMPACT_ABOVE = 20
+COMPACT_DROPS = ("overview", "poster_url", "top_cast")
+MONEY = re.compile(r"(\d+(?:\.\d+)?)\s*(k|m|mm|million|b|bn|billion)?")
+MONEY_UNITS = {"": 1, "k": 1e3, "m": 1e6, "mm": 1e6, "million": 1e6, "b": 1e9, "bn": 1e9, "billion": 1e9}
 RATING_VOTE_FLOORS = (1000, 200, 50)
 PERSON_RATING_VOTE_FLOOR = 50
 MAX_ALTERNATIVES = 4
@@ -52,7 +59,9 @@ PERSON_ROLES = ("any", "actor", "director", "writer", "producer", "crew")
 PERSON_SORTS = {"popularity": "popularity", "rating": "rating", "release_date": "release_date",
                 "vote_count": "votes", "title": "title"}
 COMPANY_HINT = (". Studio brands span several companies: Disney is 'Walt Disney Pictures', 'Walt Disney Animation "
-                "Studios', 'Pixar', 'Marvel Studios' and 'Lucasfilm Ltd.'; Warner is 'Warner Bros. Pictures'.")
+                "Studios', 'Pixar', 'Marvel Studios' and 'Lucasfilm Ltd.'; Warner is 'Warner Bros. Pictures'; "
+                "Paramount is 'Paramount Pictures'; Fox is '20th Century Fox' (renamed '20th Century Studios' "
+                "in 2020) and 'Fox Searchlight Pictures'.")
 CORPORATE_SUFFIX = re.compile(r"\b(ltd|inc|llc|corp|corporation|co|company|gmbh|plc)\b\.?")
 SELF_CHARACTER = re.compile(r"^\s*(self|himself|herself|themselves|themself)\b", re.IGNORECASE)
 CHARTS = {"trending_day": "/trending/movie/day", "trending_week": "/trending/movie/week",
@@ -355,27 +364,113 @@ def _paged(client, path: str, params: dict, limit: int) -> tuple[list[dict], int
     return results[:limit], total
 
 
-def _add_details(client, rows: list[dict], region: str) -> None:
-    """Add money, certification, runtime, director and top cast to discover rows (one call each)."""
-    def fetch(row):
+def _summary(client, movie_id: int, region: str) -> dict:
+    """Money, certification, runtime, directors, top cast and companies for one movie. Cached in
+    trimmed form: full details with credits run to tens of KB each."""
+    key = f"summary:{movie_id}:{region}:{_language()}"
+    cached = _CACHE.get(key)
+    if cached is not None:
+        return cached
+    details = client.get(f"/movie/{movie_id}", {"language": _language(), "append_to_response": "credits,release_dates"})
+    summary = {
+        "budget_usd": _money(details.get("budget")),
+        "revenue_usd": _money(details.get("revenue")),
+        "runtime_minutes": details.get("runtime") or None,
+        "certification": _release_certification(details.get("release_dates"), region),
+        "directors": _crew_names(details.get("credits"), {"Director"}),
+        "top_cast": [c["name"] for c in _cast(details.get("credits"), 5)],
+        "companies": [c.get("name") for c in details.get("production_companies") or []],
+    }
+    _CACHE.set(key, summary, LOOKUP_TTL_SECONDS)
+    return summary
+
+
+def _summaries(client, movie_ids: list[int], region: str) -> dict[int, dict]:
+    def fetch(movie_id):
         try:
-            details = client.get(f"/movie/{row['id']}",
-                                 {"language": _language(), "append_to_response": "credits,release_dates"})
+            return movie_id, _summary(client, movie_id, region)
         except TmdbError as ex:
-            row["details_error"] = str(ex)
-            return
-        row.update({
-            "budget_usd": _money(details.get("budget")),
-            "revenue_usd": _money(details.get("revenue")),
-            "runtime_minutes": details.get("runtime") or None,
-            "certification": _release_certification(details.get("release_dates"), region),
-            "directors": _crew_names(details.get("credits"), {"Director"}),
-            "top_cast": [c["name"] for c in _cast(details.get("credits"), 5)],
-            "companies": [c.get("name") for c in details.get("production_companies") or []],
-        })
+            return movie_id, {"details_error": str(ex)}
 
     with ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as pool:
-        list(pool.map(fetch, rows))
+        return dict(pool.map(fetch, movie_ids))
+
+
+def _money_arg(args: dict, name: str) -> int | None:
+    """A USD amount: 152000000, '152M', '$152 million', '1.5B'."""
+    value = args.get(name)
+    if value is None or value == "":
+        return None
+    text = str(value).strip().lower().replace("$", "").replace(",", "").replace("usd", "").strip()
+    match = MONEY.fullmatch(text)
+    if not match:
+        raise ToolInputError(f"{name} must be a USD amount such as 152000000 or '152M', got {value!r}")
+    return int(float(match.group(1)) * MONEY_UNITS[match.group(2) or ""])
+
+
+def _in_bounds(summary: dict, bounds: dict) -> bool:
+    """Unknown money (TMDB has no figure) never satisfies a money filter."""
+    for field, (low, high) in bounds.items():
+        value = summary.get(field)
+        if value is None or (low is not None and value < low) or (high is not None and value > high):
+            return False
+    return True
+
+
+def _scan(client, params: dict, bounds: dict, limit: int, region: str, start_page: int = 1,
+          before=None, after=None) -> tuple[list[tuple[dict, dict]], int, bool]:
+    """Walk discover pages from ``start_page``, fetching each movie's summary, keeping those within
+    ``bounds``. ``before``/``after`` (revenue -> bool) skip movies ahead of a sorted revenue window
+    and end the walk past it. Returns (movie, summary) pairs, movies scanned, and whether the whole
+    candidate range was covered (False when the scan budget ran out first)."""
+    kept: list[tuple[dict, dict]] = []
+    scanned = 0
+    page = start_page
+    while True:
+        data = client.get("/discover/movie", {**params, "page": page})
+        movies = data.get("results") or []
+        summaries = _summaries(client, [m["id"] for m in movies], region)
+        for movie in movies:
+            scanned += 1
+            summary = summaries[movie["id"]]
+            if "details_error" in summary:  # e.g. rate limited: skip it, don't mistake it for no revenue
+                continue
+            revenue = summary.get("revenue_usd")
+            if before and before(revenue):
+                continue
+            if after and after(revenue):
+                return kept, scanned, True
+            if _in_bounds(summary, bounds):
+                kept.append((movie, summary))
+                if len(kept) >= limit:
+                    return kept, scanned, True
+        last_page = min(data.get("total_pages") or 1, MAX_PAGE)
+        if not movies or page >= last_page:
+            return kept, scanned, True
+        if scanned >= MAX_SCANNED:
+            return kept, scanned, False
+        page += 1
+
+
+def _revenue_window_start(client, params: dict, region: str, before) -> int | None:
+    """First page whose last movie is not ahead of the revenue window, by binary search over the
+    revenue-sorted pages (about 9 probes for TMDB's 500-page maximum). None if no page reaches it."""
+    def last_revenue(page: int):
+        movies = client.get("/discover/movie", {**params, "page": page}).get("results") or []
+        return _summary(client, movies[-1]["id"], region).get("revenue_usd") if movies else None
+
+    first = client.get("/discover/movie", {**params, "page": 1})
+    pages = min(first.get("total_pages") or 1, MAX_PAGE)
+    if not first.get("results") or before(last_revenue(pages)):
+        return None
+    low, high = 1, pages
+    while low < high:
+        middle = (low + high) // 2
+        if before(last_revenue(middle)):
+            low = middle + 1
+        else:
+            high = middle
+    return low
 
 
 # --- tools ------------------------------------------------------------------------------------
@@ -429,7 +524,16 @@ def discover_movies(args: dict) -> dict:
                          ("runtime_max", "with_runtime.lte")):
         params[param] = _number(args, field)
     params["with_original_language"] = (str(args.get("original_language") or "").strip().lower() or None)
-    params["with_origin_country"] = (str(args.get("origin_country") or "").strip().upper() or None)
+    origin = str(args.get("origin_country") or "").strip().upper()
+    if origin:
+        params["with_origin_country"] = None if origin in ANY_COUNTRY else origin
+    elif not any(args.get(f) for f in ("cast", "crew", "companies", "original_language")):
+        # Broad list questions default to the configured origin country (US); naming people, studios
+        # or a language means the user already chose (Jackie Chan, Studio Ghibli, Korean films).
+        origin = ((_secret("TMDB_ORIGIN_COUNTRY") or "").strip() or DEFAULT_ORIGIN_COUNTRY).upper()
+        if origin not in ANY_COUNTRY:
+            params["with_origin_country"] = origin
+            defaults["origin_country"] = origin
 
     services = _as_list(args.get("streaming_on"))
     if services:
@@ -450,26 +554,77 @@ def discover_movies(args: dict) -> dict:
     params["sort_by"] = f"{SORT_FIELDS[sort]}.{order}"
     params = {k: v for k, v in params.items() if v is not None}
     limit = _limit(args.get("limit"), 20)
+    bounds = {}
+    for field, low_arg, high_arg in (("revenue_usd", "min_revenue", "max_revenue"),
+                                     ("budget_usd", "min_budget", "max_budget")):
+        low, high = _money_arg(args, low_arg), _money_arg(args, high_arg)
+        if low is not None or high is not None:
+            bounds[field] = (low, high)
+
     if sort == "rating" and "vote_count.gte" not in params:
         # Highest vote floor that still fills the request: 1000 keeps 'best of 2015' to films people
         # saw; niche filters (1990s Korean films) fall back to lower floors instead of returning nothing.
         for floor in RATING_VOTE_FLOORS:
             params["vote_count.gte"] = floor
-            movies, total = _paged(client, "/discover/movie", params, limit)
-            if total >= limit:
+            first = client.get("/discover/movie", {**params, "page": 1})
+            if (first.get("total_results") or 0) >= limit:
                 break
         defaults["min_votes"] = floor
+
+    money_filter = None
+    if bounds:
+        # TMDB can sort by revenue but not filter on it, so money filters read each movie's details.
+        low, high = bounds.get("revenue_usd", (None, None))
+        before = after = None
+        start = 1
+        if sort == "revenue" and "revenue_usd" in bounds:
+            if order == "desc":
+                before = (lambda r: r is not None and r > high) if high is not None else None
+                after = lambda r: r is None or (low is not None and r < low)  # noqa: E731
+            else:
+                before = lambda r: r is None or (low is not None and r < low)  # noqa: E731
+                after = (lambda r: r is not None and r > high) if high is not None else None
+            if before:
+                start = _revenue_window_start(client, params, region, before)
+        if start is None:
+            pairs, scanned, complete = [], 0, True
+        else:
+            pairs, scanned, complete = _scan(client, params, bounds, limit, region, start, before, after)
+        movies = [m for m, _ in pairs]
+        summaries = {m["id"]: s for m, s in pairs}
+        total = None
+        money_filter = {"bounds": {k: {"min": lo, "max": hi} for k, (lo, hi) in bounds.items()},
+                        "movies_checked": scanned, "complete": complete}
+        if not complete:
+            money_filter["note"] = (f"Stopped after checking {scanned} movies; narrow the other filters "
+                                    "(years, genres, min_votes) or sort by revenue to search further.")
     else:
         movies, total = _paged(client, "/discover/movie", params, limit)
+        summaries = None
+        if args.get("include_details") or sort == "revenue":
+            summaries = _summaries(client, [m["id"] for m in movies], region)
+
     genre_names = _genre_names(client)
-    rows = [_movie_row(m, genre_names) for m in movies]
-    if args.get("include_details") or sort == "revenue":
-        _add_details(client, rows[:MAX_DETAILED], region)
+    compact = len(movies) > COMPACT_ABOVE
+    rows = []
+    for movie in movies:
+        row = _movie_row(movie, genre_names)
+        if summaries is not None:
+            row.update(summaries[movie["id"]])
+        if compact:
+            for field in COMPACT_DROPS:
+                row.pop(field, None)
+        rows.append(row)
 
     hidden = {"language", "include_adult", "include_video"}
-    return {"total_results": total, "returned": len(rows),
-            "tmdb_filters": {k: v for k, v in params.items() if k not in hidden},
-            "resolved": resolved, "defaults_applied": defaults, "results": rows}
+    result = {"total_results": total, "returned": len(rows),
+              "tmdb_filters": {k: v for k, v in params.items() if k not in hidden},
+              "resolved": resolved, "defaults_applied": defaults, "results": rows}
+    if money_filter:
+        result["money_filter"] = money_filter
+    if compact:
+        result["compact"] = f"Over {COMPACT_ABOVE} results: overview, poster_url and top_cast omitted."
+    return result
 
 
 def search(args: dict) -> dict:
@@ -707,10 +862,17 @@ DISCOVER_SCHEMA = {
         "(e.g. two actors with one name), call again with the right id as a string. Studios and "
         "keywords must match a TMDB name (near) exactly; otherwise the error lists candidates to retry "
         "with. Sort guide: 'best'/'highest rated' -> rating (unless min_votes is set, the highest vote "
-        "floor of 1000/200/50 that still fills the limit is applied);'biggest'/'highest grossing'/'box office' -> revenue (results then include "
-        "revenue_usd, worldwide lifetime gross, null when TMDB has no figure); 'popular' -> popularity, "
-        "which measures CURRENT activity on TMDB, not popularity at release. Ratings are TMDB user "
-        "scores (0-10), not IMDb/Rotten Tomatoes. 20 results by default; raise limit for more."),
+        "floor of 1000/200/50 that still fills the limit is applied); 'biggest'/'highest grossing'/"
+        "'box office' -> revenue (results then include revenue_usd, worldwide lifetime gross, null when "
+        "TMDB has no figure); 'popular' -> popularity, which measures CURRENT activity on TMDB, not "
+        "popularity at release. Gross/budget conditions ('grossed under $152M', 'budget over $100M') "
+        "-> min_revenue/max_revenue/min_budget/max_budget; with sort=revenue they jump straight to the "
+        "cut-off, so 'top grossing under X' is one call. For a span of years use released_from/"
+        "released_to in ONE call, not a call per year. Broad searches default to US-origin films "
+        "(defaults_applied.origin_country; say so in the answer); naming cast, crew, companies or "
+        "original_language skips that default, and origin_country='any' turns it off. Ratings are TMDB "
+        "user scores (0-10), not IMDb/Rotten Tomatoes. 20 results by default; raise limit for more "
+        f"(over {COMPACT_ABOVE} results, rows omit overview/poster/cast to stay readable)."),
     "parameters": {
         "type": "object",
         "properties": {
@@ -740,13 +902,17 @@ DISCOVER_SCHEMA = {
             "runtime_min": {"type": "integer", "description": "Minimum runtime in minutes."},
             "runtime_max": {"type": "integer", "description": "Maximum runtime in minutes."},
             "original_language": {"type": "string", "description": "ISO 639-1 original language, e.g. 'ko' for Korean films."},
-            "origin_country": {"type": "string", "description": "ISO 3166-1 origin country, e.g. 'JP'."},
+            "origin_country": {"type": "string", "description": "ISO 3166-1 origin country, e.g. 'JP', or 'any' for worldwide. Default for broad searches: US (not applied when cast, crew, companies or original_language is given)."},
+            "min_revenue": {"type": "string", "description": "Worldwide gross at least this many USD, e.g. '100M' or 100000000. Movies with no TMDB revenue figure are excluded."},
+            "max_revenue": {"type": "string", "description": "Worldwide gross at most this many USD, e.g. '152M' for 'grossed under 152 million'."},
+            "min_budget": {"type": "string", "description": "Budget at least this many USD, e.g. '100M'."},
+            "max_budget": {"type": "string", "description": "Budget at most this many USD, e.g. '5M' for low-budget films."},
             "streaming_on": {**NAMES, "description": "Streaming services in the configured region (any of them), e.g. ['Netflix'], ['Disney Plus']."},
             "watch_monetization": {"type": "array", "items": {"type": "string", "enum": ["flatrate", "free", "ads", "rent", "buy"]}, "description": "With streaming_on: how it is offered (flatrate = subscription)."},
             "sort": {"type": "string", "enum": list(SORT_FIELDS), "description": "popularity (default), rating, revenue, release_date, vote_count or title."},
             "order": {"type": "string", "enum": ["desc", "asc"], "description": "desc (default; asc for title)."},
             "limit": {"type": "integer", "description": f"Results to return (default 20, max {MAX_LIMIT})."},
-            "include_details": {"type": "boolean", "description": f"Also fetch budget, revenue, runtime, certification, directors, top cast and companies for the first {MAX_DETAILED} results (one extra call each). Automatic when sort=revenue."},
+            "include_details": {"type": "boolean", "description": "Also fetch budget, revenue, runtime, certification, directors, top cast and companies for every result (one extra call each, cached). Automatic when sort=revenue or a money filter is set."},
         },
     },
 }

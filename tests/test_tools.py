@@ -7,7 +7,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import tools  # noqa: E402
-from client import TmdbError  # noqa: E402
+from client import TmdbError, TtlCache  # noqa: E402
 
 GENRES = {"genres": [{"id": 28, "name": "Action"}, {"id": 35, "name": "Comedy"},
                      {"id": 878, "name": "Science Fiction"}, {"id": 10749, "name": "Romance"}]}
@@ -40,10 +40,12 @@ class FakeClient:
 
     def get(self, path, params=None, ttl=None):
         self.calls.append((path, dict(params or {})))
-        if path not in self.routes:
-            raise AssertionError(f"unexpected call {path}")
-        route = self.routes[path]
-        return route(params or {}) if callable(route) else route
+        if path in self.routes:
+            route = self.routes[path]
+            return route(params or {}) if callable(route) else route
+        if path.startswith("/movie/") and "/movie/*" in self.routes:  # any movie id: route(id)
+            return self.routes["/movie/*"](int(path.rsplit("/", 1)[1]))
+        raise AssertionError(f"unexpected call {path}")
 
     def params(self, path):
         return [p for called, p in self.calls if called == path]
@@ -79,8 +81,9 @@ def fake(monkeypatch):
         client = FakeClient(routes)
         monkeypatch.setattr(tools, "_client", lambda: client)
         return client
-    monkeypatch.delenv("TMDB_REGION", raising=False)
-    monkeypatch.delenv("TMDB_LANGUAGE", raising=False)
+    monkeypatch.setattr(tools, "_CACHE", TtlCache())
+    for name in ("TMDB_REGION", "TMDB_LANGUAGE", "TMDB_ORIGIN_COUNTRY"):
+        monkeypatch.delenv(name, raising=False)
     return install
 
 
@@ -161,19 +164,168 @@ def test_rating_sort_uses_the_highest_vote_floor_that_fills_the_limit(fake):
                 "results": [{"id": i, "title": f"M{i}"} for i in range(min(total, 20))]}
 
     client = fake(base_routes(**{"/discover/movie": discover}))
-    result = call(tools.discover_movies, year=2015, sort="rating", limit=10)
-    assert [p["vote_count.gte"] for p in client.params("/discover/movie")] == [1000, 200]
+    result = call(tools.discover_movies, year=2015, sort="rating", limit=10, origin_country="any")
+    assert [p["vote_count.gte"] for p in client.params("/discover/movie")] == [1000, 200, 200]
     assert result["defaults_applied"] == {"min_votes": 200}
     assert result["returned"] == 10
-    result = call(tools.discover_movies, year=2015, sort="rating", limit=100)
+    result = call(tools.discover_movies, year=2015, sort="rating", limit=100, origin_country="any")
     assert result["defaults_applied"] == {"min_votes": 50}
 
 
 def test_rating_sort_keeps_the_callers_vote_floor(fake):
     client = fake(base_routes())
-    result = call(tools.discover_movies, year=2015, sort="rating", min_votes=5, limit=1)
+    result = call(tools.discover_movies, year=2015, sort="rating", min_votes=5, limit=1, origin_country="any")
     assert [p["vote_count.gte"] for p in client.params("/discover/movie")] == [5]
     assert result["defaults_applied"] == {}
+
+
+# --- origin country default ------------------------------------------------------------------
+
+def test_broad_searches_default_to_us_films(fake):
+    client = fake(base_routes())
+    result = call(tools.discover_movies, year=2015, genres=["Comedy"], limit=1)
+    assert client.params("/discover/movie")[0]["with_origin_country"] == "US"
+    assert result["defaults_applied"] == {"origin_country": "US"}
+
+
+@pytest.mark.parametrize("args", [
+    {"cast": ["Tom Hanks"]}, {"companies": ["Pixar"]}, {"original_language": "ko"}, {"origin_country": "any"},
+])
+def test_naming_people_studios_or_language_skips_the_origin_default(fake, args):
+    client = fake(base_routes())
+    result = call(tools.discover_movies, limit=1, **args)
+    assert "with_origin_country" not in client.params("/discover/movie")[0]
+    assert "origin_country" not in result["defaults_applied"]
+
+
+def test_explicit_and_configured_origin_countries(fake, monkeypatch):
+    client = fake(base_routes())
+    call(tools.discover_movies, origin_country="jp", limit=1)
+    assert client.params("/discover/movie")[0]["with_origin_country"] == "JP"
+    monkeypatch.setenv("TMDB_ORIGIN_COUNTRY", "gb")
+    call(tools.discover_movies, limit=1)
+    assert client.params("/discover/movie")[1]["with_origin_country"] == "GB"
+    monkeypatch.setenv("TMDB_ORIGIN_COUNTRY", "any")
+    result = call(tools.discover_movies, limit=1)
+    assert "with_origin_country" not in client.params("/discover/movie")[2]
+    assert result["defaults_applied"] == {}
+
+
+# --- money filters ---------------------------------------------------------------------------
+
+def revenue_world(pages=10, per_page=20):
+    """Movies 1..N sorted by revenue descending: movie i grossed (N + 1 - i) million."""
+    count = pages * per_page
+
+    def discover(params):
+        page = params["page"]
+        ids = range((page - 1) * per_page + 1, min(page * per_page, count) + 1)
+        return {"total_pages": pages, "total_results": count,
+                "results": [{"id": i, "title": f"M{i}", "release_date": "2013-01-01"} for i in ids]}
+
+    def movie(movie_id):
+        return {"revenue": (count + 1 - movie_id) * 1_000_000, "budget": movie_id * 100_000}
+
+    return base_routes(**{"/discover/movie": discover, "/movie/*": movie})
+
+
+def test_revenue_sort_with_a_cap_jumps_to_the_cut_off(fake):
+    client = fake(revenue_world())
+    result = call(tools.discover_movies, released_from="2011", released_to="2015", sort="revenue",
+                  max_revenue="152M", limit=5)
+    assert [r["id"] for r in result["results"]] == [49, 50, 51, 52, 53]
+    assert result["results"][0]["revenue_usd"] == 152_000_000
+    assert result["money_filter"]["complete"] is True
+    assert result["total_results"] is None
+    assert len(client.params("/discover/movie")) <= 7  # page 1 + ~4 probes + the scan, not 10 pages
+    assert len([c for c in client.calls if c[0].startswith("/movie/")]) <= 30
+
+
+def test_revenue_window_stops_at_the_lower_bound(fake):
+    fake(revenue_world())
+    result = call(tools.discover_movies, sort="revenue", min_revenue=150_000_000, max_revenue="$152 million", limit=50)
+    assert [r["id"] for r in result["results"]] == [49, 50, 51]
+    assert result["money_filter"]["complete"] is True
+
+
+def test_revenue_cap_above_everything_starts_at_the_top(fake):
+    fake(revenue_world())
+    result = call(tools.discover_movies, sort="revenue", max_revenue="1B", limit=2)
+    assert [r["id"] for r in result["results"]] == [1, 2]
+
+
+def test_money_filter_on_another_sort_scans_and_skips_unknown_figures(fake):
+    def movie(movie_id):
+        if movie_id % 3 == 0:
+            return {"revenue": 0}
+        return {"revenue": 50_000_000 if movie_id % 2 else 500_000_000}
+
+    client = fake(base_routes(**{"/movie/*": movie}))
+    result = call(tools.discover_movies, sort="popularity", max_revenue="152M", limit=4, origin_country="any")
+    assert [r["id"] for r in result["results"]] == [101, 103, 107, 109]  # odd, not a multiple of 3
+    assert all(r["revenue_usd"] == 50_000_000 for r in result["results"])
+    assert client.params("/discover/movie")[0]["sort_by"] == "popularity.desc"
+
+
+def test_money_scan_reports_when_its_budget_runs_out(fake, monkeypatch):
+    monkeypatch.setattr(tools, "MAX_SCANNED", 30)
+    fake(base_routes(**{"/movie/*": lambda movie_id: {"revenue": 900_000_000}}))
+    result = call(tools.discover_movies, max_revenue="152M", limit=5)
+    assert result["results"] == []
+    assert result["money_filter"]["complete"] is False
+    assert result["money_filter"]["movies_checked"] == 40
+    assert "narrow the other filters" in result["money_filter"]["note"]
+
+
+def test_failed_detail_fetches_are_skipped_not_treated_as_the_boundary(fake):
+    def movie(movie_id):
+        if movie_id == 50:
+            raise TmdbError("TMDB error 429: slow down", 429)
+        return {"revenue": (201 - movie_id) * 1_000_000}
+
+    routes = revenue_world()
+    routes["/movie/*"] = movie
+    fake(routes)
+    result = call(tools.discover_movies, sort="revenue", max_revenue="152M", limit=3)
+    assert [r["id"] for r in result["results"]] == [49, 51, 52]
+
+
+def test_budget_filter(fake):
+    fake(revenue_world())
+    result = call(tools.discover_movies, sort="revenue", max_budget="0.5M", limit=10)
+    assert [r["id"] for r in result["results"]] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.parametrize("value, expected", [
+    (152000000, 152_000_000), ("152M", 152_000_000), ("$152 million", 152_000_000),
+    ("1.5B", 1_500_000_000), ("$1,200,000", 1_200_000), ("750k", 750_000),
+])
+def test_money_amounts(value, expected):
+    assert tools._money_arg({"x": value}, "x") == expected
+
+
+def test_bad_money_amount_is_a_tool_error(fake):
+    fake(base_routes())
+    assert "max_revenue must be a USD amount" in call(tools.discover_movies, max_revenue="lots")["error"]
+
+
+def test_details_cover_every_row_and_large_results_are_compact(fake):
+    client = fake(base_routes(**{"/movie/*": lambda movie_id: {"revenue": movie_id, "budget": 0}}))
+    result = call(tools.discover_movies, include_details=True, limit=25)
+    assert len([c for c in client.calls if c[0].startswith("/movie/")]) == 25
+    assert all("revenue_usd" in r for r in result["results"])
+    assert all("overview" not in r and "poster_url" not in r and "top_cast" not in r for r in result["results"])
+    assert "compact" in result
+    small = call(tools.discover_movies, include_details=True, limit=3)
+    assert "overview" in small["results"][0] and "top_cast" in small["results"][0]
+    assert "compact" not in small
+
+
+def test_details_are_cached_between_calls(fake):
+    client = fake(base_routes(**{"/movie/*": lambda movie_id: {"revenue": 5}}))
+    call(tools.discover_movies, include_details=True, limit=3)
+    call(tools.discover_movies, include_details=True, limit=3)
+    assert len([c for c in client.calls if c[0].startswith("/movie/")]) == 3
 
 
 def test_company_without_an_exact_name_is_an_error_listing_candidates(fake):

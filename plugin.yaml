@@ -26,3 +26,5 @@ optional_env:
     description: "ISO 3166-1 country for certifications, charts and streaming providers (default US)"
   - name: TMDB_LANGUAGE
     description: "Response language (default en-US)"
+  - name: TMDB_ORIGIN_COUNTRY
+    description: "Origin country that broad movie searches default to (default US; 'any' for worldwide)"

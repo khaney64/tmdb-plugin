@@ -27,6 +27,10 @@ You pass names, not TMDB ids. The tools look up the ids for people, studios, key
 ## What the data can and can't answer
 
 - **Revenue** is worldwide lifetime gross in USD, entered by TMDB users. It is often missing for smaller films; the tools return `null` there, not 0. There are no domestic, weekend or inflation-adjusted figures. Budget has the same limits.
+- **Gross and budget filters:** `min_revenue`, `max_revenue`, `min_budget` and `max_budget` accept values like `"152M"` or `152000000`. TMDB can sort by revenue but not filter on it, so the tool reads each candidate movie's details. Movies with no figure never match.
+  - With `sort=revenue`, it binary-searches the revenue-sorted pages to find the cut-off, so "top grossing under $152M" takes about 40 requests.
+  - With any other sort, it reads movies in order until it has enough or has checked 300. If it stops early, `money_filter.complete` is false.
+- **Origin country:** broad searches default to US-origin films (`TMDB_ORIGIN_COUNTRY`, `any` for worldwide). The default is skipped when the request names cast, crew, studios or an original language. "Jackie Chan movies" or "Korean films" would otherwise come back empty. The default appears in `defaults_applied`.
 - **Ratings** are TMDB user scores from 0 to 10, not IMDb, Rotten Tomatoes or Metacritic. Sorting by rating applies a minimum vote count, so obscure titles with few votes don't top the list. Discover uses the highest of 1000, 200 or 50 votes that still fills the request; filmographies use 50.
 - **Popularity** measures activity on TMDB now, not how popular a film was on release.
 - **Studios:** a brand like Disney is several TMDB companies (Walt Disney Pictures, Walt Disney Animation Studios, Pixar, Marvel Studios, Lucasfilm Ltd.). TMDB's company search ranks poorly, and "Disney" puts Disney+ first. So studio and keyword names must match a TMDB name exactly or nearly (plural forms and suffixes like "Ltd." are ignored). Otherwise the tool returns the closest candidates for the agent to retry with.
@@ -46,6 +50,7 @@ Add the token to `~/.hermes/.env` (mode 600). Copy it from themoviedb.org: **Set
 TMDB_READ_ACCESS_TOKEN=eyJ...
 # TMDB_REGION=US        # country for age ratings, charts and streaming services (default US)
 # TMDB_LANGUAGE=en-US   # response language (default en-US)
+# TMDB_ORIGIN_COUNTRY=US  # origin country for broad searches (default US; "any" for worldwide)
 ```
 
 Then restart the gateway, which loads plugins at startup:
@@ -65,7 +70,8 @@ hermes tools list | grep tmdb  # the five tmdb_* tools
   - It retries HTTP 429 up to twice, honouring `Retry-After`. TMDB's limit is about 40 requests per second.
 - `tools.py` holds the five tools and the name-to-id lookups.
   - Genre, streaming-provider and name lookups are cached in memory for 6 to 24 hours.
-  - `tmdb_discover_movies` with `include_details` (automatic when sorting by revenue) fetches each movie's details, up to 20, five at a time.
+  - With `include_details`, `tmdb_discover_movies` fetches every returned movie's details, five at a time. This is automatic when sorting by revenue or using a money filter. A trimmed copy of each movie's details is cached for 6 hours.
+  - Results with more than 20 rows leave out each movie's overview, poster and cast, which keeps 100 rows around 15 KB.
 
 ## Command line (Claude Code skills and other agents)
 
