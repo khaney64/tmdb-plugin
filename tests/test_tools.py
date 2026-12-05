@@ -21,6 +21,18 @@ PEOPLE = {
 }
 
 
+COMPANIES = {
+    "pixar": [{"id": 3, "name": "Pixar", "origin_country": "US"}, {"id": 99, "name": "Pixar Canada"}],
+    "disney": [{"id": 322033, "name": "Disney+"}, {"id": 99981, "name": "Disney Türkiye", "origin_country": "TR"}],
+    "lucasfilm": [{"id": 11928, "name": "Luna-Film"}, {"id": 1, "name": "Lucasfilm Ltd."}],
+    "a24": [{"id": 293354, "name": "A24"}, {"id": 41077, "name": "A24"}, {"id": 279130, "name": "A25"}],
+}
+KEYWORDS = {
+    "time travel": [{"id": 4379, "name": "time travel"}, {"id": 279500, "name": "bike travel"}],
+    "zombies": [{"id": 301112, "name": "us' zombies"}, {"id": 12377, "name": "zombie"}],
+}
+
+
 class FakeClient:
     def __init__(self, routes):
         self.routes = routes
@@ -49,10 +61,8 @@ def base_routes(**extra):
     routes = {
         "/genre/movie/list": GENRES,
         "/search/person": lambda p: {"results": PEOPLE.get(p["query"], [])},
-        "/search/company": lambda p: {"results": [
-            {"id": 3, "name": "Pixar", "origin_country": "US"}, {"id": 99, "name": "Pixar Canada"}]
-            if p["query"].lower() == "pixar" else []},
-        "/search/keyword": {"results": [{"id": 4379, "name": "time travel"}]},
+        "/search/company": lambda p: {"results": COMPANIES.get(p["query"].lower(), [])},
+        "/search/keyword": lambda p: {"results": KEYWORDS.get(p["query"].lower(), [])},
         "/watch/providers/movie": {"results": [
             {"provider_id": 8, "provider_name": "Netflix", "display_priority": 1},
             {"provider_id": 337, "provider_name": "Disney Plus", "display_priority": 2},
@@ -142,13 +152,55 @@ def test_streaming_service_partial_name_uses_display_priority(fake):
     assert client.params("/discover/movie")[0]["with_watch_providers"] == "337"
 
 
-def test_rating_sort_applies_a_vote_floor_unless_given(fake):
+def test_rating_sort_uses_the_highest_vote_floor_that_fills_the_limit(fake):
+    totals = {1000: 3, 200: 12, 50: 400}
+
+    def discover(params):
+        total = totals[params["vote_count.gte"]]
+        return {"total_pages": 1, "total_results": total,
+                "results": [{"id": i, "title": f"M{i}"} for i in range(min(total, 20))]}
+
+    client = fake(base_routes(**{"/discover/movie": discover}))
+    result = call(tools.discover_movies, year=2015, sort="rating", limit=10)
+    assert [p["vote_count.gte"] for p in client.params("/discover/movie")] == [1000, 200]
+    assert result["defaults_applied"] == {"min_votes": 200}
+    assert result["returned"] == 10
+    result = call(tools.discover_movies, year=2015, sort="rating", limit=100)
+    assert result["defaults_applied"] == {"min_votes": 50}
+
+
+def test_rating_sort_keeps_the_callers_vote_floor(fake):
     client = fake(base_routes())
-    result = call(tools.discover_movies, year=2015, sort="rating", limit=1)
-    assert client.params("/discover/movie")[0]["vote_count.gte"] == tools.RATING_VOTE_FLOOR
-    assert result["defaults_applied"] == {"min_votes": tools.RATING_VOTE_FLOOR}
-    call(tools.discover_movies, year=2015, sort="rating", min_votes=1000, limit=1)
-    assert client.params("/discover/movie")[1]["vote_count.gte"] == 1000
+    result = call(tools.discover_movies, year=2015, sort="rating", min_votes=5, limit=1)
+    assert [p["vote_count.gte"] for p in client.params("/discover/movie")] == [5]
+    assert result["defaults_applied"] == {}
+
+
+def test_company_without_an_exact_name_is_an_error_listing_candidates(fake):
+    client = fake(base_routes())
+    error = call(tools.discover_movies, companies=["Disney"])["error"]
+    assert "No TMDB company is named 'Disney'. Closest: Disney+ (322033), Disney Türkiye (99981)" in error
+    assert "Walt Disney Pictures" in error
+    assert client.params("/discover/movie") == []
+
+
+def test_near_exact_company_and_keyword_names_match(fake):
+    client = fake(base_routes())
+    result = call(tools.discover_movies, companies=["Lucasfilm"], keywords=["zombies"], limit=1)
+    params = client.params("/discover/movie")[0]
+    assert params["with_companies"] == "1"
+    assert params["with_keywords"] == "12377"
+    assert result["resolved"]["companies"][0]["name"] == "Lucasfilm Ltd."
+
+
+def test_same_named_companies_are_all_included(fake):
+    client = fake(base_routes())
+    result = call(tools.discover_movies, companies=["A24", "Pixar"], limit=1)
+    assert client.params("/discover/movie")[0]["with_companies"] == "293354|41077|3"
+    assert result["resolved"]["companies"][0]["ids"] == [293354, 41077]
+    assert result["resolved"]["companies"][0]["alternatives"] == [{"id": 279130, "name": "A25"}]
+    call(tools.discover_movies, exclude_companies=["A24"], limit=1)
+    assert client.params("/discover/movie")[1]["without_companies"] == "293354,41077"
 
 
 def test_limit_spans_pages_and_stops_at_the_last_page(fake):

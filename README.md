@@ -27,9 +27,10 @@ You pass names, not TMDB ids. The tools look up the ids for people, studios, key
 ## What the data can and can't answer
 
 - **Revenue** is worldwide lifetime gross in USD, entered by TMDB users. It is often missing for smaller films; the tools return `null` there, not 0. There are no domestic, weekend or inflation-adjusted figures. Budget has the same limits.
-- **Ratings** are TMDB user scores from 0 to 10, not IMDb, Rotten Tomatoes or Metacritic. Sorting by rating applies a minimum vote count (200 for discover, 50 for filmographies), so obscure titles with few votes don't top the list.
+- **Ratings** are TMDB user scores from 0 to 10, not IMDb, Rotten Tomatoes or Metacritic. Sorting by rating applies a minimum vote count, so obscure titles with few votes don't top the list. Discover uses the highest of 1000, 200 or 50 votes that still fills the request; filmographies use 50.
 - **Popularity** measures activity on TMDB now, not how popular a film was on release.
-- **Studios:** a brand like Disney is several TMDB companies (Walt Disney Pictures, Pixar, Marvel Studios, Lucasfilm and others). Name the ones you mean.
+- **Studios:** a brand like Disney is several TMDB companies (Walt Disney Pictures, Walt Disney Animation Studios, Pixar, Marvel Studios, Lucasfilm Ltd.). TMDB's company search ranks poorly, and "Disney" puts Disney+ first. So studio and keyword names must match a TMDB name exactly or nearly (plural forms and suffixes like "Ltd." are ignored). Otherwise the tool returns the closest candidates for the agent to retry with.
+- **Crew filter:** `crew` matches any crew job, including "Thanks" credits. "Directed by" questions go through `tmdb_person` with `role=director`.
 - **Awards** such as the Oscars are not in TMDB.
 
 ## Install (default Hermes profile)

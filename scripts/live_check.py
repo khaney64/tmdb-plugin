@@ -133,6 +133,28 @@ def tool_runs() -> None:
 
     r = run_tool("discover (bad genre)", tools.discover_movies, genres=["Space Opera"])
 
+    run_tool("discover (brand, not a company)", tools.discover_movies, companies=["Disney"])
+
+    r = run_tool("discover", tools.discover_movies, companies=[
+        "Walt Disney Pictures", "Walt Disney Animation Studios", "Pixar", "Marvel Studios", "Lucasfilm"],
+        sort="revenue", limit=5)
+    print("  resolved:", [(e["name"], e.get("ids") or e["id"]) for e in r.get("resolved", {}).get("companies", [])])
+    titles(r.get("results", []), "revenue_usd")
+
+    r = run_tool("discover", tools.discover_movies, companies=["A24"], sort="rating", limit=5)
+    print("  resolved:", r.get("resolved", {}).get("companies"), "defaults:", r.get("defaults_applied"))
+    titles(r.get("results", []), "rating", "votes")
+
+    r = run_tool("discover", tools.discover_movies, keywords=["zombies"], sort="rating", limit=5)
+    print("  resolved:", [(e["name"], e["id"]) for e in r.get("resolved", {}).get("keywords", [])],
+          "defaults:", r.get("defaults_applied"))
+    titles(r.get("results", []), "rating", "votes")
+
+    r = run_tool("discover", tools.discover_movies, original_language="ko", released_from="1990",
+                 released_to="1999", sort="rating", limit=5)
+    print("  defaults:", r.get("defaults_applied"))
+    titles(r.get("results", []), "rating", "votes")
+
 
 def main() -> int:
     token = os.environ.get(tools.TOKEN_ENV, "").strip()

@@ -34,7 +34,7 @@ LOOKUP_TTL_SECONDS = 6 * 3600
 MAX_LIMIT = 100
 MAX_DETAILED = 20
 DETAIL_WORKERS = 5
-RATING_VOTE_FLOOR = 200
+RATING_VOTE_FLOORS = (1000, 200, 50)
 PERSON_RATING_VOTE_FLOOR = 50
 MAX_ALTERNATIVES = 4
 OVERVIEW_CHARS = 300
@@ -51,6 +51,9 @@ ROLE_JOBS = {"director": {"Director"}, "writer": WRITER_JOBS, "producer": PRODUC
 PERSON_ROLES = ("any", "actor", "director", "writer", "producer", "crew")
 PERSON_SORTS = {"popularity": "popularity", "rating": "rating", "release_date": "release_date",
                 "vote_count": "votes", "title": "title"}
+COMPANY_HINT = (". Studio brands span several companies: Disney is 'Walt Disney Pictures', 'Walt Disney Animation "
+                "Studios', 'Pixar', 'Marvel Studios' and 'Lucasfilm Ltd.'; Warner is 'Warner Bros. Pictures'.")
+CORPORATE_SUFFIX = re.compile(r"\b(ltd|inc|llc|corp|corporation|co|company|gmbh|plc)\b\.?")
 SELF_CHARACTER = re.compile(r"^\s*(self|himself|herself|themselves|themself)\b", re.IGNORECASE)
 CHARTS = {"trending_day": "/trending/movie/day", "trending_week": "/trending/movie/week",
           "popular": "/movie/popular", "top_rated": "/movie/top_rated",
@@ -231,6 +234,14 @@ def _alternatives(results: list, match: dict, describe) -> list[dict]:
     return [describe(r) for r in results if r is not match][:MAX_ALTERNATIVES]
 
 
+def _normalized(text: str) -> str:
+    """Name for loose comparison: no punctuation (except + and &, so 'Disney+' stays distinct from
+    'Disney') or company suffix, and each word singular, so 'Lucasfilm' matches 'Lucasfilm Ltd.'
+    and 'zombies' matches 'zombie'."""
+    words = re.findall(r"\w+|[+&]", CORPORATE_SUFFIX.sub(" ", text.casefold()))
+    return " ".join(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in words)
+
+
 def _describe_person(person: dict) -> dict:
     return {"id": person.get("id"), "name": person.get("name"),
             "known_for_department": person.get("known_for_department"),
@@ -245,7 +256,12 @@ def _describe_named(item: dict) -> dict:
 
 
 def _resolve(client, kind: str, name: str) -> dict:
-    """Map a person/company/keyword name (or a numeric TMDB id) to an id, with the runners-up."""
+    """Map a person/company/keyword name (or a numeric TMDB id) to an id, with the runners-up.
+
+    People: the most popular exact name, else TMDB's best match (person search ranks well).
+    Companies and keywords: only an exact or near-exact name. Their search ranks poorly ('Disney'
+    puts Disney+ and Disney Türkiye before Walt Disney Pictures), so anything else is an error that
+    lists the candidates. Same-named companies (TMDB has two 'A24's) are all kept, in ``ids``."""
     if name.isdigit():
         return {"input": name, "id": int(name)}
     params = {"query": name}
@@ -258,15 +274,29 @@ def _resolve(client, kind: str, name: str) -> dict:
     exact = [r for r in results if (r.get("name") or "").casefold() == wanted]
     if kind == "person":
         match = max(exact, key=lambda r: r.get("popularity") or 0) if exact else results[0]
-        describe = _describe_person
+        resolved = {"input": name, **_describe_person(match)}
+        alternatives = _alternatives(results, match, _describe_person)
     else:
-        match = exact[0] if exact else results[0]
-        describe = _describe_named
-    resolved = {"input": name, **describe(match)}
-    alternatives = _alternatives(results, match, describe)
+        matches = exact or [r for r in results if _normalized(r.get("name") or "") == _normalized(name)]
+        if not matches:
+            closest = ", ".join("{} ({})".format(r.get("name"), r.get("id")) for r in results[:6])
+            raise ToolInputError(f"No TMDB {kind} is named {name!r}. Closest: {closest}. Retry with an exact "
+                                 f"name or id{COMPANY_HINT if kind == 'company' else '.'}")
+        resolved = {"input": name, **_describe_named(matches[0])}
+        if len(matches) > 1:
+            resolved["ids"] = [m.get("id") for m in matches]
+        alternatives = [_describe_named(r) for r in results if r not in matches][:MAX_ALTERNATIVES]
     if alternatives:
         resolved["alternatives"] = alternatives
     return resolved
+
+
+def _ids(entries: list[dict], mode: str) -> str:
+    """Join resolved ids; same-named companies count as one, so they are OR'd in 'any' mode only
+    (TMDB cannot group, so 'all' keeps each entry's first id)."""
+    if mode == "all":
+        return _join([e["id"] for e in entries], mode)
+    return _join([i for e in entries for i in e.get("ids") or [e["id"]]], mode)
 
 
 def _genre_names(client) -> dict[int, str]:
@@ -370,14 +400,14 @@ def discover_movies(args: dict) -> dict:
         if names:
             entries = [_resolve(client, kind, n) for n in names]
             resolved[field] = entries
-            params[param] = _join([e["id"] for e in entries], _mode(args, f"{field}_mode", default_mode))
+            params[param] = _ids(entries, _mode(args, f"{field}_mode", default_mode))
     for field, kind, param in (("exclude_companies", "company", "without_companies"),
                                ("exclude_keywords", "keyword", "without_keywords")):
         names = _as_list(args.get(field))
         if names:
             entries = [_resolve(client, kind, n) for n in names]
             resolved[field] = entries
-            params[param] = _join([e["id"] for e in entries], "all")
+            params[param] = _join([i for e in entries for i in e.get("ids") or [e["id"]]], "all")
 
     genres = _as_list(args.get("genres"))
     if genres:
@@ -418,12 +448,19 @@ def discover_movies(args: dict) -> dict:
     if order not in ("asc", "desc"):
         raise ToolInputError(f"order must be 'asc' or 'desc', got {order!r}")
     params["sort_by"] = f"{SORT_FIELDS[sort]}.{order}"
-    if sort == "rating" and params.get("vote_count.gte") is None:
-        params["vote_count.gte"] = RATING_VOTE_FLOOR
-        defaults["min_votes"] = RATING_VOTE_FLOOR
-
     params = {k: v for k, v in params.items() if v is not None}
-    movies, total = _paged(client, "/discover/movie", params, _limit(args.get("limit"), 20))
+    limit = _limit(args.get("limit"), 20)
+    if sort == "rating" and "vote_count.gte" not in params:
+        # Highest vote floor that still fills the request: 1000 keeps 'best of 2015' to films people
+        # saw; niche filters (1990s Korean films) fall back to lower floors instead of returning nothing.
+        for floor in RATING_VOTE_FLOORS:
+            params["vote_count.gte"] = floor
+            movies, total = _paged(client, "/discover/movie", params, limit)
+            if total >= limit:
+                break
+        defaults["min_votes"] = floor
+    else:
+        movies, total = _paged(client, "/discover/movie", params, limit)
     genre_names = _genre_names(client)
     rows = [_movie_row(m, genre_names) for m in movies]
     if args.get("include_details") or sort == "revenue":
@@ -667,10 +704,10 @@ DISCOVER_SCHEMA = {
         "'Tom Hanks movies with Meg Ryan', 'highest-grossing Pixar films', 'PG-13 sci-fi from the 90s "
         "on Netflix'. Pass names, not ids: people, studios, keywords and streaming services are "
         "resolved for you, and `resolved` shows each match with alternatives. If a match is wrong "
-        "(e.g. two actors with one name, or a studio with several companies such as Disney/Pixar/"
-        "Marvel), call again with the right id as a string or list the companies you mean. "
-        "Sort guide: 'best'/'highest rated' -> rating (a 200-vote floor is applied unless min_votes "
-        "is set); 'biggest'/'highest grossing'/'box office' -> revenue (results then include "
+        "(e.g. two actors with one name), call again with the right id as a string. Studios and "
+        "keywords must match a TMDB name (near) exactly; otherwise the error lists candidates to retry "
+        "with. Sort guide: 'best'/'highest rated' -> rating (unless min_votes is set, the highest vote "
+        "floor of 1000/200/50 that still fills the limit is applied);'biggest'/'highest grossing'/'box office' -> revenue (results then include "
         "revenue_usd, worldwide lifetime gross, null when TMDB has no figure); 'popular' -> popularity, "
         "which measures CURRENT activity on TMDB, not popularity at release. Ratings are TMDB user "
         "scores (0-10), not IMDb/Rotten Tomatoes. 20 results by default; raise limit for more."),
@@ -682,9 +719,9 @@ DISCOVER_SCHEMA = {
             "released_to": {"type": "string", "description": "Released on/before: YYYY or YYYY-MM-DD."},
             "cast": {**NAMES, "description": "Actor names (or TMDB person ids), e.g. ['Tom Hanks', 'Meg Ryan']."},
             "cast_mode": {**MODE, "description": "all (default): every actor appears; any: at least one."},
-            "crew": {**NAMES, "description": "Crew names (any crew job: directing, writing, producing, ...). For 'directed by X' prefer tmdb_person with role=director, which filters by job."},
+            "crew": {**NAMES, "description": "Crew names, matching ANY crew job (writing, producing, even 'Thanks' credits). For 'directed by X' use tmdb_person with role=director instead, which filters by job."},
             "crew_mode": {**MODE, "description": "all (default) or any."},
-            "companies": {**NAMES, "description": "Production companies/studios, e.g. ['Pixar'] or ['Marvel Studios', 'Lucasfilm Ltd.']."},
+            "companies": {**NAMES, "description": "Production companies by their TMDB name, e.g. ['Pixar'], ['A24']. A brand is several companies: Disney = ['Walt Disney Pictures', 'Walt Disney Animation Studios', 'Pixar', 'Marvel Studios', 'Lucasfilm Ltd.'] with companies_mode=any."},
             "companies_mode": {**MODE, "description": "any (default): made by at least one; all: co-produced by every one."},
             "exclude_companies": {**NAMES, "description": "Companies to exclude."},
             "genres": {**NAMES, "description": "Genres, e.g. ['Comedy', 'Romance']: Action, Adventure, Animation, Comedy, Crime, Documentary, Drama, Family, Fantasy, History, Horror, Music, Mystery, Romance, Science Fiction, TV Movie, Thriller, War, Western."},
@@ -699,7 +736,7 @@ DISCOVER_SCHEMA = {
             "certification_country": {"type": "string", "description": "Country whose ratings apply (default the configured region, US)."},
             "min_rating": {"type": "number", "description": "Minimum TMDB user score, 0-10."},
             "max_rating": {"type": "number", "description": "Maximum TMDB user score, 0-10."},
-            "min_votes": {"type": "integer", "description": "Minimum number of TMDB votes; use it to skip obscure titles."},
+            "min_votes": {"type": "integer", "description": "Minimum number of TMDB votes; use it to skip obscure titles (blockbusters have 10000+)."},
             "runtime_min": {"type": "integer", "description": "Minimum runtime in minutes."},
             "runtime_max": {"type": "integer", "description": "Maximum runtime in minutes."},
             "original_language": {"type": "string", "description": "ISO 639-1 original language, e.g. 'ko' for Korean films."},
