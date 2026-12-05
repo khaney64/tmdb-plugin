@@ -1,0 +1,27 @@
+name: tmdb
+version: 0.1.0
+description: >
+  Read-only movie lookup tools over The Movie Database (TMDB) API: discover movies by year, cast,
+  crew, studio, genre, keyword, certification, rating, runtime and streaming service; search;
+  movie details (budget, revenue, cast, crew, where to watch); a person's filmography by role;
+  and trending/popular/top-rated/now-playing/upcoming charts. This product uses the TMDB API but
+  is not endorsed or certified by TMDB.
+author: khaney64
+homepage: https://github.com/khaney64/tmdb-plugin
+provides_tools:
+  - tmdb_discover_movies
+  - tmdb_search
+  - tmdb_movie_details
+  - tmdb_person
+  - tmdb_charts
+provides_hooks: []
+requires_env:
+  - name: TMDB_READ_ACCESS_TOKEN
+    description: "TMDB API Read Access Token (sent as a Bearer token), from themoviedb.org Settings > API"
+    prompt: "TMDB API Read Access Token"
+    password: true
+optional_env:
+  - name: TMDB_REGION
+    description: "ISO 3166-1 country for certifications, charts and streaming providers (default US)"
+  - name: TMDB_LANGUAGE
+    description: "Response language (default en-US)"
