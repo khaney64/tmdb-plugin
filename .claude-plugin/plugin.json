@@ -1,0 +1,12 @@
+{
+  "name": "tmdb",
+  "version": "0.1.0",
+  "description": "Answer movie questions from The Movie Database (TMDB): top movies by year, rating or gross, cast and crew, studios, genres, filmographies, streaming availability and charts. This product uses the TMDB API but is not endorsed or certified by TMDB.",
+  "author": {
+    "name": "khaney64"
+  },
+  "homepage": "https://github.com/khaney64/tmdb-plugin",
+  "repository": "https://github.com/khaney64/tmdb-plugin",
+  "license": "MIT",
+  "keywords": ["movies", "tmdb", "film"]
+}

@@ -77,7 +77,19 @@ hermes tools list | grep tmdb  # the five tmdb_* tools
   - The list tools (`tmdb_discover_movies`, `tmdb_person` and `tmdb_charts`) fetch every returned movie's details by default, five at a time: gross, budget, age rating, runtime, directors and studios. A trimmed copy of each movie's details is cached for 6 hours. Pass `include_details: false` to get a quicker list without them.
   - Results with more than 20 rows leave out each movie's overview, poster and cast, which keeps 100 rows around 15 KB.
 
-## Command line (Claude Code skills and other agents)
+## Claude Code
+
+This repo is also a Claude Code plugin with a `tmdb` skill (`skills/tmdb/SKILL.md`). The skill runs the same tools through the command-line script below, so Claude Code answers movie questions the same way Hermes does.
+
+```
+/plugin install tmdb --marketplace khaney64/tmdb-plugin
+```
+
+Set the token where Claude Code can read it: a `TMDB_READ_ACCESS_TOKEN` environment variable, or the token on its own in `~/.tmdb/token`. The skill needs Python 3.10 or later on the machine and installs nothing.
+
+Hermes ignores `.claude-plugin/` and `skills/`. It loads only `plugin.yaml` and `__init__.py`, and a `plugin.yaml` plugin gets skills only through `ctx.register_skill`, which this plugin doesn't call.
+
+## Command line (other agents)
 
 `scripts/tmdb_cli.py` runs the same tools without Hermes. Each command takes the same arguments as its tool, as one JSON object, and prints the tool's JSON:
 
@@ -91,8 +103,6 @@ python scripts/tmdb_cli.py schema discover      # parameter definitions
 - **Commands:** `discover`, `search`, `movie`, `person` and `charts`.
 - **Exit codes:** 0 for a result, 1 for a tool error (`{"error": ...}`), 2 for bad usage.
 - **Token:** read from `TMDB_READ_ACCESS_TOKEN`. If that isn't set, from the file named by `TMDB_TOKEN_FILE`, which defaults to `~/.tmdb/token`.
-
-To use it as a [Claude Code skill](https://docs.claude.com/en/docs/claude-code/skills), write a `~/.claude/skills/tmdb/SKILL.md` that runs this script. Copy the commands and the "which sort answers which question" guidance from the tool descriptions in `tools.py`.
 
 ## Development
 

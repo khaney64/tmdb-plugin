@@ -1,0 +1,16 @@
+{
+  "name": "tmdb-plugin",
+  "owner": {
+    "name": "khaney64"
+  },
+  "metadata": {
+    "description": "TMDB movie questions for Claude Code"
+  },
+  "plugins": [
+    {
+      "name": "tmdb",
+      "description": "Movie questions from The Movie Database (TMDB): top movies by year, rating or gross, cast, studios, genres, filmographies, streaming and charts.",
+      "source": "./"
+    }
+  ]
+}
